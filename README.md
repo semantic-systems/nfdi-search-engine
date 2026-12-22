@@ -134,7 +134,7 @@ docker compose -f compose.infra.yml up --detach
 
 Using an external volume, it cant be removed by accident via docker compose down -v.
 
-Required in `.env`: `ELASTIC_PASSWORD`, `KIBANA_SYSTEM_PASSWORD`, and `KIBANA_ENCRYPTION_KEY`. Kibana is published on port 5601 and is the only authenticated way into elasticsearch from outside the network; elasticsearch itself publishes no port.
+Required in `.env`: `ELASTIC_PASSWORD`, `KIBANA_SYSTEM_PASSWORD`, and `KIBANA_ENCRYPTION_KEY`. Kibana is published on port 5601 and is the only authenticated way into elasticsearch from outside the network; elasticsearch publishes port 9200 on localhost only.
 
 ### Local development
 

@@ -86,7 +86,7 @@ def create_app() -> Flask:
 
     # Flask-Login
     login_manager.init_app(app)
-    login_manager.login_view = "login"
+    login_manager.login_view = "auth.login"
 
     # Flask-Limiter
     limiter.init_app(app)
