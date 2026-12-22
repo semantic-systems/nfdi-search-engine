@@ -5,6 +5,7 @@ import logging
 import logging.config
 
 from flask import Flask
+from redis import Redis
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 from config import Config
@@ -17,7 +18,10 @@ from nfdi_search_engine.infra.elastic.indices import ensure_indices
 from nfdi_search_engine.infra.observability.init import init_tracing, TracingConfig
 from nfdi_search_engine.infra.store.in_memory_result_store import InMemoryTTLResultStore
 from nfdi_search_engine.infra.store.in_memory_kv_store import InMemoryTTLKVStore
-from nfdi_search_engine.infra.jobs.inprocess_dispatcher import InProcessDispatcher
+from nfdi_search_engine.infra.store.redis_result_store import RedisResultStore
+from nfdi_search_engine.infra.store.redis_kv_store import RedisKVStore
+from nfdi_search_engine.infra.jobs.celery_app import init_celery
+from nfdi_search_engine.infra.jobs.celery_dispatcher import CeleryDispatcher
 from nfdi_search_engine.infra.jobs.tracking_processor import TrackingProcessor
 from nfdi_search_engine.infra.jobs.chatbot_processor import ChatbotProcessor
 from nfdi_search_engine.services.user_service import UserService
@@ -31,6 +35,7 @@ from nfdi_search_engine.services.analytics_service import AnalyticsService
 from nfdi_search_engine.services.publication_details_service import PublicationDetailsService, DetailsSettings
 from nfdi_search_engine.services.researcher_details_service import ResearcherDetailsService, OpenAISettings
 from nfdi_search_engine.services.resource_details_service import ResourceDetailsService
+from nfdi_search_engine.services.recommendation_service import RecommendationService, RecommendationSettings
 
 
 def create_app() -> Flask:
@@ -44,6 +49,35 @@ def create_app() -> Flask:
 
     app.config.from_object(Config)
 
+    # Redis is required for concurrency
+    web_concurrency = app.config["WEB_CONCURRENCY"]
+    if not app.config["REDIS_URL"] and web_concurrency > 1:
+        raise RuntimeError(
+            f"WEB_CONCURRENCY={web_concurrency} requires REDIS_URL"
+        )
+    logger.info(
+        "Storage mode: %s",
+        "redis" if app.config["REDIS_URL"] else "in-process (single web process only)",
+    )
+
+    # redis makes every kind of per-process state visible to the other processes
+    redis_client = Redis.from_url(
+        app.config["REDIS_URL"],
+        socket_timeout=2,
+        socket_connect_timeout=2,
+    ) if app.config["REDIS_URL"] else None
+
+    app.config["RATELIMIT_STORAGE_URI"] = app.config["REDIS_URL"] or "memory://"
+
+    if redis_client is not None:
+        app.config["SESSION_TYPE"] = "redis"
+        app.config["SESSION_REDIS"] = redis_client
+        app.config["RATELIMIT_STORAGE_OPTIONS"] = {
+            "socket_timeout": 2,
+            "socket_connect_timeout": 2,
+        }
+        app.config["RATELIMIT_IN_MEMORY_FALLBACK_ENABLED"] = True
+
     # register jinja filters
     register_filters(app)
 
@@ -52,7 +86,7 @@ def create_app() -> Flask:
 
     # Flask-Login
     login_manager.init_app(app)
-    login_manager.login_view = "login"
+    login_manager.login_view = "auth.login"
 
     # Flask-Limiter
     limiter.init_app(app)
@@ -60,11 +94,12 @@ def create_app() -> Flask:
     # register error handlers
     register_error_handlers(app)
 
-    # result store
-    result_store = InMemoryTTLResultStore()
-
-    # details store
-    details_store = InMemoryTTLKVStore[dict]()
+    if redis_client is not None:
+        result_store = RedisResultStore(redis_client)
+        details_store = RedisKVStore[dict](redis_client, key_prefix="details")
+    else:
+        result_store = InMemoryTTLResultStore()
+        details_store = InMemoryTTLKVStore[dict]()
 
     # elastic client and setup
     es = get_es_client(
@@ -74,23 +109,18 @@ def create_app() -> Flask:
     )
     ensure_indices(es)
 
-    # background jobs‚
-    tracking_tasks = TrackingProcessor(es)
-    chatbot_tasks = ChatbotProcessor(
-        result_store=result_store,
-        settings=ChatbotSettings.from_config(app.config)
-    )
+    # background jobs
+    # the processors hold the job logic
+    # the Celery tasks in infra/jobs/tasks/ look them up here at run time (see init_celery)
+    processors = {
+        "tracking": TrackingProcessor(es),
+        "chatbot": ChatbotProcessor(
+            result_store=result_store,
+            settings=ChatbotSettings.from_config(app.config)
+        ),
+    }
 
-    jobs = InProcessDispatcher(
-        handlers={
-            "tracking.activity.write": tracking_tasks.handle_write_activity,
-            "tracking.search_term.write": tracking_tasks.handle_write_search_term,
-            "tracking.user_agent.upsert": tracking_tasks.handle_upsert_user_agent,
-            "tracking.event.write": tracking_tasks.handle_write_event,
-            "tracking.visitor_id.propagate": tracking_tasks.handle_propagate_visitor_id,
-            "chatbot.index_search_results": chatbot_tasks.handle_index_search_results,
-        }
-    )
+    jobs = CeleryDispatcher()
 
     # services
     user_service = UserService(
@@ -152,11 +182,17 @@ def create_app() -> Flask:
         tracking=tracking_service,
     )
 
+    recommendation_service = RecommendationService(
+        settings=RecommendationSettings.from_config(app.config),
+        tracking=tracking_service,
+    )
+
     # expose shared objects in app.extensions‚
     app.extensions["logger"] = logger
     app.extensions["result_store"] = result_store
     app.extensions["details_store"] = details_store
     app.extensions["job_dispatcher"] = jobs
+    app.extensions["processors"] = processors
     app.extensions["es_client"] = es
     app.extensions["services"] = {
         "search": search_service,
@@ -168,6 +204,7 @@ def create_app() -> Flask:
         "publication_details": pub_details_service,
         "researcher_details": researcher_details_service,
         "resource_details": resource_details_service,
+        "recommendations": recommendation_service,
     }
 
     # register user loader
@@ -195,5 +232,8 @@ def create_app() -> Flask:
     app.register_blueprint(account_bp)
     app.register_blueprint(chatbot_bp)
     app.register_blueprint(details_bp)
+
+    # register the celery tasks; main.py starts the worker
+    init_celery(app)
 
     return app

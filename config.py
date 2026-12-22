@@ -1,4 +1,5 @@
 import os
+import tempfile
 from dotenv import find_dotenv, load_dotenv
 
 from typing import Optional
@@ -52,6 +53,18 @@ class Settings(BaseSettings):
     TRACING_SAMPLER_ARG: Optional[float] = None
     TRACING_INSTRUMENT_FLASK: bool = True
     TRACING_INSTRUMENT_REQUESTS: bool = True
+    TRACING_INSTRUMENT_CELERY: bool = True
+
+    # Full Redis url, e.g. redis://redis:6379/0
+    # Unset means celery runs in-process on an in-memory broker
+    REDIS_URL: Optional[str] = None
+
+    # last-run times of scheduled jobs, defaults to a temp file
+    CELERY_BEAT_SCHEDULE_FILE: Optional[str] = None
+
+    # gunicorn worker processes; anything above 1 requires REDIS_URL.
+    # Must be a real env var: gunicorn reads it before .env is loaded
+    WEB_CONCURRENCY: int = 1
 
     model_config = SettingsConfigDict(env_file=find_dotenv(), env_file_encoding='utf-8', extra='ignore')
 
@@ -119,16 +132,25 @@ class Config:
         TRACING_SAMPLER_ARG = app_settings.TRACING_SAMPLER_ARG
         TRACING_INSTRUMENT_FLASK = app_settings.TRACING_INSTRUMENT_FLASK
         TRACING_INSTRUMENT_REQUESTS = app_settings.TRACING_INSTRUMENT_REQUESTS
+        TRACING_INSTRUMENT_CELERY = app_settings.TRACING_INSTRUMENT_CELERY
+
+        REDIS_URL = app_settings.REDIS_URL
+        CELERY_BEAT_SCHEDULE_FILE = app_settings.CELERY_BEAT_SCHEDULE_FILE
+        WEB_CONCURRENCY = app_settings.WEB_CONCURRENCY
 
     SESSION_PERMANENT = False
     SESSION_TYPE = "filesystem"
+    PERMANENT_SESSION_LIFETIME = 7 * 24 * 60 * 60
 
     REQUEST_HEADER_USER_AGENT = "nfdi4dsBot/1.0 (https://www.nfdi4datascience.de/nfdi4dsBot/; nfdi4dsBot@nfdi4datascience.de)"
-    REQUEST_TIMEOUT = 10
+    REQUEST_TIMEOUT = 5
 
     NUMBER_OF_RECORDS_TO_SHOW_ON_PAGE_LOAD = 20
     NUMBER_OF_RECORDS_TO_APPEND_ON_LAZY_LOAD = 10
     NUMBER_OF_RECORDS_FOR_SEARCH_ENDPOINT = 100
+
+    SEARCH_RESULTS_TTL_SECONDS = 15 * 60
+    DETAILS_SNAPSHOT_TTL_S = 30 * 60
 
     DATE_FORMAT_FOR_REPORT = "%B %d, %Y"
     DATE_FORMAT_FOR_ELASTIC = "%Y-%m-%d"
@@ -167,6 +189,7 @@ class Config:
             "module": "openalex_publications",
             "search-endpoint": f"https://api.openalex.org/works?page=1&per-page={NUMBER_OF_RECORDS_FOR_SEARCH_ENDPOINT}&search=",
             "get-publication-endpoint": "https://api.openalex.org/works/",
+            "recommendations-endpoint": "https://api.openalex.org/works/",
             "get-researcher-publications-endpoint": "https://api.openalex.org/works?filter=author.id:",
         },
         "OPENALEX - Researchers": {
@@ -655,6 +678,29 @@ class Config:
                 "aliases": 10.0,
             },
         },
+    }
+
+    JOBS = {
+        # Jobs are registered by dropping a file into infra/jobs/tasks/. Listing one
+        # here additionally runs it on a timer. Example:
+        # "beat_schedule": {
+        #     "hello-world-every-10s": {
+        #         "task": "hello.world",
+        #         "schedule": 10.0,
+        #     }
+        # }
+        # Prefer crontab() over an interval for anything rarer than a restart:
+        # an interval counts from the last run, which beat only remembers via
+        # CELERY_BEAT_SCHEDULE_FILE
+        "beat_schedule": {},
+    }
+
+    CELERY = {
+        "broker_url": app_settings.REDIS_URL or "memory://",
+        "beat_schedule_filename": app_settings.CELERY_BEAT_SCHEDULE_FILE or os.path.join(
+            tempfile.gettempdir(), "celerybeat-schedule"
+        ),
+        "run_worker_in_process": not app_settings.REDIS_URL,
     }
 
     ELASTIC = {
